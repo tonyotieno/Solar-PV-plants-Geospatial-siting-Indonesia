@@ -1,0 +1,1202 @@
+---
+title: "A GIS-based analysis of Solar Power Plant Investment potentials in Indonesia:
+  A decarbonised electrical supply vision to 2040"
+author: "Tony Otieno"
+date: "2025-01-06"
+output: html_document
+---
+
+```{r}
+#library imports
+library(tmap)
+library(sf)
+library(terra)
+library(raster)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(stars)            
+library(ggspatial)
+```
+
+
+
+## 1) Country snapshot
+
+```{r}
+setwd('C:/Users/pc/Desktop/UCL/[BENV0093]_[NQMJ9]_[06012025]')
+```
+
+The study begins by obtaining information on the total capacity of installed, in construction and planned renewable power plants in Indonesia
+
+```{r}
+newpowerplants <- read.csv("powerplants.csv")
+existingnewplants = newpowerplants[newpowerplants$status =='existing',]
+head(newpowerplants)
+
+capacity <- sum(newpowerplants$Capacity_GW , na.rm = TRUE)
+# Print the result
+cap <- paste("The total installed capacity of renewables in Indonesia is", capacity, "GW")
+print(cap)
+```
+
+#### We can see that the total current installed capacity of renewables in Indonesia is 18.95 GW
+
+#### Next we plot these exisitng renewable powerplants
+
+
+
+```{r}
+Base_map = st_read('idn_adm_bps_20200401_shp/idn_admbnda_adm1_bps_20200401.shp') #base map
+```
+
+```{r}
+# Check for columns with all NULL values
+non_null_columns <- Base_map %>%
+  select(where(~ any(!is.na(.))))
+
+# Assign back to the original data
+base_map1 <- non_null_columns
+
+```
+
+```{r exisitng_planned_renewable_plants}
+sf_renewables <- st_as_sf(newpowerplants, coords = c("longitude", "latitude"), crs = 4326)#renewable power stations
+tmap_mode("view")
+tm_shape(base_map1)+ 
+   tm_polygons(#col = NULL,  # Set to NULL to avoid coloring
+              id = "ADM1_EN",  # Replace with the column name containing province names
+              popup.vars = TRUE)+  # Optional: add popup with additional information+
+  tm_shape(sf_renewables)+ 
+  tm_dots(size = "capacity_mw", 
+          col = "status",
+          border.col = "black", 
+          border.alpha = 0.5) +
+  tm_layout(title = "Power Plant Locations by Installed Capacity")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+
+## 2) Solar power plant site suitability analysis
+
+### Climatic factors
+
+#### 1) Surface Solar Radiation downwards
+
+Surface solar radiation downs is the chief climatic factor determining site suitability for potential power plants. Data on solar radiation downwards is imported from ECMWF Climate data store. The data is in point coordinate form and shows the average monthly values of SSRD for the year 2024.
+
+```{r}
+ssrd = rast('ssrd.grib')
+#MASKING the raster file to Indonesia base map
+
+#Reproject the shapefile to match the raster's CRS (if necessary)
+# Check if the CRS is the same for both raster and shapefile
+if (st_crs(base_map1) != crs(ssrd)) {
+  base_map1 <- st_transform(base_map1, crs(ssrd))
+}
+
+#Convert the multipolygon shapefile to a vector (for masking)
+base_map1_vect <- vect(base_map1)
+
+#Mask the raster using the multipolygon shapefile
+masked_raster <- mask(ssrd, base_map1_vect)
+
+ssrd_df <- as.data.frame(masked_raster, xy = TRUE)
+head(ssrd_df,3)
+```
+
+Since the data contains the monthly averages, we take the average to compute annual average SSRD for 2024
+
+```{r}
+ssrd_average = mean(ssrd)
+ssrd_average_df <- as.data.frame(ssrd_average, xy = TRUE)
+
+colnames(ssrd_average_df)[colnames(ssrd_average_df) == "mean"] <- "mean_SSRD_Jm2"
+tail(ssrd_average_df, 3)
+```
+
+Finally we plot the solar radiation data. Since the point data from ECMWF climate data store was extracted using a bounding box we need to mask the data onto Indonesia base map to get only SSRD values within Indonesia.
+
+```{r}
+bmap = st_read('gadm41_IDN_shp/gadm41_IDN_0.shp')
+library(tmap)
+library(sf)
+
+# --- Mask onto Indonesia ---
+ssrd_sf <- st_as_sf(ssrd_average_df, coords = c("x", "y"), crs = 4326)
+masked_ssrd <- st_intersection(ssrd_sf, bmap)
+
+# --- Plot (tmap v4 syntax) ---
+tmap_mode("view")
+
+tm_shape(bmap) +
+  tm_polygons() +
+tm_shape(masked_ssrd) +
+  tm_dots(
+    fill = "mean_SSRD_Jm2",          # 'col' → 'fill'
+    size = 0.01,
+    fill.scale = tm_scale(           # replaces 'palette = "Oranges"'
+      values = "brewer.oranges"      # new palette name
+    )
+  ) +
+  tm_title("Mean Surface Solar Radiation Downwards (J/m²)") +  # replaces tm_layout(title = ...)
+  tm_scalebar(position = c("left", "bottom"))                  # replaces tm_scale_bar()
+
+```
+
+
+
+##### SSRD Interpolation
+
+Using the point data from ECMWF on SSRD, Inverse distance weighting is used as the spatial interpolation tool to obtain a continuous map of SSRD. The choice of this interpolation method is the fact that it is simple to interpret and does not rely on strong assumptions. It is less computationally intensive than other interpolation algorithms e.g. Kriging, while allowing the user flexibility to set the influence of nearby points through the inverse decay exponent. It also applies Tobler's first rule of geography - everything is related to everything but closer phenomena are more correlated than further away phenomena
+
+##### Inverse decay power determination
+
+To begin, we use Root mean square error (RMSE) and K-fold cross validation to determine which distance decay power results in the highest interpolation accuracy.
+
+```{r}
+library(gstat)
+# step 1: extract point cooridnates
+coor = as.data.frame(st_coordinates(masked_ssrd))
+masked_ssrd$x = coor$X
+masked_ssrd$y = coor$Y
+masked_ssrd_nogeom = st_drop_geometry(masked_ssrd)
+```
+
+```{r}
+#RMSE function
+RMSE <- function(observed, predicted) {
+  sqrt(mean((predicted - observed)^2, na.rm=TRUE))
+}
+
+n_idp = 20 #examine power ranging from 1 to 20
+n_fold =10
+
+rmse <- rep(NA, n_fold) #generate 10 NA
+set.seed(7713)
+kf <- sample(1:n_fold, nrow(masked_ssrd_nogeom), replace=TRUE)
+va = data.frame( c(1:n_idp), NA)
+colnames(va) =c("idp","rmse") 
+
+
+for (j in 1:n_idp) 
+{
+  for (i in 1:n_fold) {
+    test <- masked_ssrd_nogeom[kf == 1, ]
+    train <- masked_ssrd_nogeom[kf != 1, ]
+    gs2 <- gstat(formula=mean_SSRD_Jm2~1, locations=~x+y, data=train, nmax=Inf, set=list(idp=j))
+    pre = predict(gs2, test, debug.level=0 )
+    rmse[i] <- RMSE(test$mean_SSRD_Jm2, pre$var1.pred)
+  }
+  va[j,2] = (mean(rmse) )
+}
+```
+
+```{r}
+
+library(ggplot2)
+ggplot(va) +
+  geom_point(aes(x = idp, y= rmse))+
+  geom_hline(yintercept=min(va), linetype="dashed", color = "red")+
+  theme_classic()
+
+```
+
+It can be seen that inverse distanced decay power, IDP = 7 results in the lowest RMSE. It is to be noted that while this offers better accuracy using IDP values greater than 2 becomes exponentially more intensive computationally and encounters difficulty in rendering the interpolated plot so a value of IDP = 2 is chosen.
+
+```{r }
+#step 2:create gstat object
+#SET IDP =2
+gs <- gstat(formula=mean_SSRD_Jm2~1, locations=~x+y, data=masked_ssrd_nogeom, nmax=Inf,set=list(idp=2)) 
+gs
+```
+
+To create a raster template for the interpolation, the solar plant size constraint is implemented i.e. no solar plant should be more than 12km2 in area. This translates to square grid cells each of size 3.464km or 0.0312 degrees.
+
+This resolution is maintained throughout the analysis of all other factors.
+
+```{r}
+#step 3: spatial interpolation
+raster_template = rast( resolution = 0.0312,
+                        xmin= 95.31, ymin=-10.91 ,xmax=141.01, ymax=5.79,
+                        )
+raster_template
+```
+
+```{r}
+#step 4: interpolate
+idw <- interpolate(raster_template, gs, debug.level=0) 
+masked_idw = mask(idw,bmap)
+
+```
+
+```{r}
+#step 5: PLOT
+masked_idw
+tmap_mode("view")
+tm_shape(masked_idw$var1.pred) +
+  tm_raster(col="var1.pred", 
+            style = "quantile", 
+            n = 5, 
+            palette= "Oranges",
+            title = "mean_annual_SSRD(J/m2)",
+            legend.show = TRUE)+
+  tm_layout(title = "Mean Surface Solar radiation downwards (J/m2)")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+##### SSRD to Power
+
+Having interpolated the mean SSRD for each grid cell in the raster file, the annual Generation potential is then obtained. Since the area of each cell is 12km2 as stipulated by the constraint, in the power conversion formula this value is used as the area constant
+
+```{r}
+#SSRD to power generation conversion
+radiation_to_power <- function(G, A=12*10^6, r=0.175, p=0.6, hours=365*24){
+  kWh <- G * A * r * p * (hours/3600) / (10^12)
+  return(kWh)
+}
+# Radiation data for solar electric (photovoltaic) systems are often represented as kilowatt-hours per square meter (kWh/m2)
+# 1 joule/m2 = 1/3600/1000 kWh / m2 (one 1KWh contains 3.6×106 Joules)
+masked_idw$annual_generation = radiation_to_power(masked_idw$var1.pred)
+#Plot
+tmap_mode("view")
+tm_shape(masked_idw$annual_generation) +
+  tm_raster(col="annual_generation", 
+            style = "quantile", 
+            n = 5, 
+            palette= "Oranges",
+            title = "Annual_TWh(TWh)",
+            legend.show = TRUE)+
+  tm_layout(title = "Annual generation potenital (TWh)")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+##### SSRD suitability index
+
+The raster data is reclassified based on SSRD and assigned a  value suitability index ranging from 1 to 7 from low to high SSRD. Since the goal is to show the absolute generation potential of each region as opposed to relative generation potential the reclassification utilizes equal-interval classes as opposed to equal-number classes (quantiles). This classification method is maintained in developing suitability indices for all subsequent variables.
+
+```{r}
+
+# Calculate breaks for equal intervals
+masked_idwR = raster(masked_idw)
+SSRD_breaks_equal <- seq(minValue(masked_idwR), maxValue(masked_idwR), length.out = 8)
+
+# Classify the raster
+SSRD_suitability_equal <- cut(masked_idw[], breaks = SSRD_breaks_equal, labels = 1:7, include.lowest = TRUE)
+SSRD_suitability_raster <- setValues(masked_idw, as.numeric(SSRD_suitability_equal))
+
+#Plot
+tmap_mode("view")
+tm_shape(SSRD_suitability_raster[[1]]) +
+  tm_raster(col="var1.pred", 
+            style = "quantile", 
+            n = 7, 
+            palette= "Oranges",
+            title = "SSRD Suitability index",
+            legend.show = TRUE)+
+  tm_layout(title = "SSRD Suitability index")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+```{r}
+masked_test =  as.data.frame(masked_idwR, xy = TRUE, na.rm = FALSE)  
+SSRD_df <- as.data.frame(SSRD_suitability_raster[[1]], xy = TRUE, na.rm = FALSE)
+View(masked_test)
+```
+
+
+#### 2) Temperature
+
+According to Literature, solar PV systems are more efficient at lower temperatures below 25 degrees celcius or 298 k. At higher temperatures, efficiency can drop from between 0.4-0.5% per degree, hence temperature is another climatic factor determining site suitability of solar PV power plants.
+
+The temperature spatial data exported from ECMWF is processed the same way as SSRD.
+
+```{r}
+bmap = st_read('gadm41_IDN_shp/gadm41_IDN_0.shp')
+temperature = rast('temperature.grib')
+
+#Reproject the shapefile to match the raster's CRS (if necessary)
+# Check if the CRS is the same for both raster and shapefile
+if (st_crs(bmap) != crs(temperature)) {
+  bmap <- st_transform(bmap, crs(temperature))
+}
+
+#Convert the multipolygon shapefile to a vector (for masking)
+base_map1_vect <- vect(bmap)
+
+#Mask the raster using the multipolygon shapefile
+temp_masked_raster <- mask(temperature, base_map1_vect)
+
+temp_df <- as.data.frame(temp_masked_raster, xy = TRUE)
+head(ssrd_df,3)
+temp_df <- as.data.frame(temp_masked_raster, xy = TRUE)
+head(temp_df,3)
+```
+
+```{r}
+#AVERAGE
+temp_average = mean(temperature)
+temp_average_df <- as.data.frame(temp_average, xy = TRUE)
+
+colnames(temp_average_df)[colnames(temp_average_df) == "mean"] <- "mean_temp_K"
+head(temp_average_df, 3)
+```
+
+```{r}
+bmap = st_read('gadm41_IDN_shp/gadm41_IDN_0.shp')
+
+#MASK onto Indonesia
+temp_sf <- st_as_sf(temp_average_df, coords = c("x", "y"), crs = 4326)
+masked_temp = st_intersection(temp_sf,bmap)
+
+library(gstat)
+# step 1: extract point cooridnates
+coor = as.data.frame(st_coordinates(masked_temp))
+masked_temp$x = coor$X
+masked_temp$y = coor$Y
+masked_temp_nogeom = st_drop_geometry(masked_temp)
+
+#step 2:create gstat object
+#SET IDP =2
+gstemp <- gstat(formula=mean_temp_K~1, locations=~x+y, data=masked_temp_nogeom, nmax=Inf,set=list(idp=2)) 
+
+idwtemp <- interpolate(raster_template, gstemp, debug.level=0) 
+masked_idwtemp = mask(idwtemp,bmap)
+
+#PLOT
+masked_idwtemp
+tmap_mode("view")
+tm_shape(masked_idwtemp$var1.pred) +
+  tm_raster(col="var1.pred", 
+            style = "quantile", 
+            n = 5, 
+            palette= "Reds",
+            title = "mean_annual_temperature(K)",
+            legend.show = TRUE)+
+  tm_layout(title = "Mean annual temperature")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+##### Temperature suitability index
+
+Similar to the SSRD raster data, the temperature data is reclassified into 7 quantiles based on temperature except this time the relation ship is inverse i.e. the lower the temperature the higher the suitability index for the region. The suitability indices are assigned ranging from 1 to 7 from high to low temperature
+
+```{r}
+masked_idwT = raster(masked_idwtemp)
+# Normalize the raster values between 0 and 1
+normalized_raster <- (masked_idwT - minValue(masked_idwT)) / 
+                     (maxValue(masked_idwT) - minValue(masked_idwT))
+
+# Invert the scale: Higher values become lower and vice versa
+inverted_raster <- 1 - normalized_raster
+
+# Define the breaks for suitability classes (based on inverted scale)
+Temp_breaks_equal <- seq(0, 1, length.out = 8)  # 7 suitability classes
+
+# Classify the raster
+Temp_suitability_equal <- cut(values(inverted_raster), breaks = Temp_breaks_equal, labels = 7:1, include.lowest = TRUE)
+Temp_suitability_raster <- setValues(inverted_raster, as.numeric(Temp_suitability_equal))
+
+#Plot
+tmap_mode("view")
+tm_shape(Temp_suitability_raster[[1]]) +
+  tm_raster(col="var1.pred", 
+            style = "quantile", 
+            n = 7, 
+            palette= "Reds",
+            title = "Temperature Suitability index",
+            legend.show = TRUE)+
+  tm_layout(title = "Temperature Suitability index")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+### Topographic factors - elevation and slope
+
+The construction costs of solar PV are proportional to the topographic constraints of the land where the solar PV plants are built. Topographies with high elevation and steep slopes lead to longer and costlier installations. Hence regions with low altitudes ideally less than 90m in elevation and less than 9% slope lend themselves to solar PV power plant installations.
+
+Grayscale elevation data from natural earth is obtained. This is downsampled elevation data from STRM-plus satellite. From the map, lower hill-shade values correspond to mounteneous or steep regions that may be inaccessible for solar PV installation.
+
+```{r}
+#import elevation data
+Elevation = rast("SR_50M/SR_50M.tif")
+
+Elevation_resampled <- resample(Elevation, raster_template, method="bilinear")
+masked_elevation = mask(Elevation_resampled, bmap)
+masked_elevation
+#Elevation Plot
+tmap_mode("view")
+earth_palette <- c("#FFFFFF","#DEB887","#8FBC8F","#006400")
+tm_shape(masked_elevation[[1]]) + 
+  tm_raster(style = "cont", palette = earth_palette,
+            title = "Hill shade value"
+            )+
+  tm_layout(title = "Elevation")
+```
+
+##### Topography suitability index
+
+Similar to prior features, a suitability index is developed for topography
+
+```{r}
+
+# Calculate breaks for equal intervals
+masked_idwE = raster(masked_elevation)
+topo_breaks_equal <- seq(minValue(masked_idwE), maxValue(masked_idwE), length.out = 8)
+
+# Classify the raster
+topo_suitability_equal <- cut(masked_idwE[], breaks = topo_breaks_equal, labels = 1:7, include.lowest = TRUE)
+topo_suitability_raster <- setValues(masked_idwE, as.numeric(topo_suitability_equal))
+
+#Plot
+tmap_mode("view")
+tm_shape(topo_suitability_raster[[1]]) +
+  tm_raster(#col="var1.pred", 
+            style = "quantile", 
+            n = 7, 
+            palette= "Greens",
+            title = "Topography Suitability index",
+            legend.show = TRUE)+
+  tm_layout(title = "Topography Suitability index")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+### Proximity factors
+
+#### 1) Proximity to the grid
+
+Regions closer to transmission lines are more suitable for solar power plant development as there are reduced costs of connectivity to the grid. This includes cost of installing transmission lines connecting the newly installed solar PV power plants to the existing grid network.
+
+```{r}
+geojson_file <- "grid.geojson" 
+
+# Define the output file name (will create multiple files: .shp, .shx, .dbf, etc.)
+# IMPORTANT: The output file path should NOT end in .shp. sf adds this automatically.
+output_shp_name <- "indonesia_powerlines_shp"
+
+# Read the GeoJSON file
+power_lines_sf <- st_read(geojson_file)
+
+st_write(
+  obj = power_lines_sf, 
+  dsn = output_shp_name, 
+  driver = "ESRI Shapefile", 
+  delete_layer = TRUE,
+  # Optional: For better compatibility, sometimes you might want to force 2D coordinates
+  # GEOMETRY_NAME = "geometry",
+  # SHAPE_LENG = 1
+)
+```
+
+
+
+```{r}
+# Transform to a suitable Projected CRS (e.g., UTM Zone 48 South for much of Indonesia)
+lines_sf = st_read("indonesia_powerlines_shp/indonesia_powerlines.shp")
+lines_sf_proj <- st_transform(lines_sf, 32748) 
+bmap_proj <- st_transform(bmap, 32748) 
+
+# Define raster with 1 km (100 m) resolution
+r_proj <- rast(
+  extent = ext(bmap_proj), 
+  resolution = 3500, # 3500 meters = 1 km
+  crs = st_crs(bmap_proj)$wkt
+)
+
+# Compute distance
+lines_vect_proj <- vect(lines_sf_proj) 
+r_dist_proj <- distance(r_proj, lines_vect_proj) # Should be much faster
+# 1. Convert the projected boundary (sf) to a terra vector object
+bmap_vect_proj <- vect(bmap_proj) 
+
+# 2. Mask the distance raster using the vector boundary
+# This is the step that clips the rectangular output to the shape of Indonesia.
+r_dist_mask <- mask(r_dist_proj, bmap_vect_proj)
+# Final step: Plot or transform back to WGS84 if needed
+# Define the target Geographic CRS (WGS84 / EPSG:4326)
+WGS84_CRS <- "EPSG:4326"
+
+# Project the masked distance raster from its current projected CRS (meters) to WGS84 (degrees)
+r_dist_mask_WGS84 <- project(
+    x = r_dist_mask, 
+    y = raster_template, 
+    method = "near" # Use 'near' (nearest neighbor) as this is classified suitability data
+)
+
+# Rename the layer in the WGS84 raster object
+names(r_dist_mask_WGS84) <- "Distance_m"
+
+
+# Set tmap to VIEW mode for interactive output
+tmap_mode("view") 
+
+# Create the map composition using the MASKED distance raster
+map_clipped <- tm_shape(r_dist_mask_WGS84) + 
+  # A. Plot the MASKED distance raster as the base map
+  tm_raster(
+    palette = "YlOrRd", 
+    style = "cont",      
+    title = "Distance to Transmission Line (m)",
+    popup.vars = c("Distance (m)" = "layer"),
+    # Set high opacity so the distance colors stand out
+    alpha = 0.8
+  ) + 
+  
+  # B. Overlay the projected power lines
+  tm_shape(lines_sf_proj) + 
+  tm_lines(
+    col = "voltage",   
+    lwd = 1.5,
+    palette = "Set1",  
+    title.col = "Voltage",
+    popup.vars = c("Voltage (V)" = "voltage")
+  ) + 
+  
+  # C. Add the country boundary outline for context
+  tm_shape(bmap_proj) +
+  tm_borders(col = "black", lwd = 1, alpha = 0.5) +
+
+  # D. Final map layout
+  tm_layout(
+    main.title = "Proximity to Power Transmission Lines in Indonesia", 
+    main.title.position = "center"
+  )
+# Display the interactive map
+map_clipped
+```
+
+
+##### Grid distance suitability index
+
+Similar to temperature, an inverse suitability index is developed i.e. regions with smaller distance to grid have higher suitability for solar PV installation
+
+```{r}
+masked_idwG = raster(r_dist_mask_WGS84)
+# Normalize the raster values between 0 and 1
+normalized_raster2 <- (masked_idwG - minValue(masked_idwG)) / 
+                     (maxValue(masked_idwG) - minValue(masked_idwG))
+
+# Invert the scale: Higher values become lower and vice versa
+inverted_raster2 <- 1 - normalized_raster2
+
+# Define the breaks for suitability classes (based on inverted scale)
+grid_breaks_equal <- seq(0, 1, length.out = 8)  # 7 suitability classes
+
+# Classify the raster
+grid_suitability_equal <- cut(values(inverted_raster2), breaks = grid_breaks_equal, labels = 1:7, include.lowest = TRUE)
+grid_suitability_raster <- setValues(inverted_raster2, as.numeric(grid_suitability_equal))
+
+
+# 1. Convert the template to terra (if not already)
+template_r <- rast(r_dist_mask_WGS84) 
+
+# 2. Create the final suitability raster with the index values (1-7)
+grid_suitability_raster <- setValues(template_r, as.numeric(as.character(grid_suitability_equal)))
+
+# 3. Rename the layer immediately (Optional but good practice)
+names(grid_suitability_raster) <- "grid_prox_Index"
+
+
+#Plot
+
+tmap_mode("view")
+tm_shape(grid_suitability_raster) +
+  tm_raster(#col="var1.pred", 
+            style = "quantile", 
+            n = 7, 
+            palette= "YlOrRd",
+            title = "Grid-proximity Suitability index",
+            legend.show = TRUE)+
+  tm_shape(lines_sf) +
+  tm_lines(col = "voltage", 
+           lwd = 1) +
+  tm_layout(title = "Grid-proximity Suitability index")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+#### 2) Proximity to demand centers (large populations)
+
+Proximity to large demand centers e.g. cities ensures there are minimal transmission losses. The grid cells of the raster file are graded based on their proximity to large demand centers. Regions closer to large demand centers would be more suitable for solar PV plant installation from the point of view of reducing the ensuing transmission losses.
+
+```{r}
+getwd()
+popn = st_read("ne_50m_populated_places/ne_50m_populated_places.shp")
+maskedppn = st_intersection(popn, bmap)
+
+tmap_mode("view")
+# Create a raster grid
+# Define raster extent and resolution
+r2 <- rast(extent = st_bbox(maskedppn), resolution = 0.2, crs =st_crs(maskedppn)$proj4string)
+values(r2) <- runif(ncell(r2), min = 0, max = 100)
+masked_r2=mask(r2,bmap)
+# Rasterize 
+maskedppn_vect <- vect(maskedppn) # Convert sf to terra object
+r_dist2 <- distance(masked_r2, maskedppn_vect) # Compute distance to nearest line
+r_dist2_mask=mask(r_dist2,bmap)
+# Plot the results
+tm_shape(r_dist2_mask) +
+  tm_raster(palette = "Greens", style = "cont", title = "Distance to demand centers (m)")+
+tm_shape(maskedppn)+
+  tm_dots(size = "POP_MAX",
+          id="NAME",
+          col = "POP_MAX",
+          border.col = "black",
+          palette = "viridis",
+          border.alpha = 0.5)+
+  tm_layout(title = "Distance to demand centers")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+
+```
+
+#### Demand-proximity index
+
+Similar to grid proximity, an inverse suitability index is developed for distance to demand centers i.e. regions with smaller distance to demand centers have higher suitability index due to reduced transmission losses.
+
+```{r}
+masked_idwD = raster(r_dist2_mask)
+# Normalize the raster values between 0 and 1
+normalized_raster3 <- (masked_idwD - minValue(masked_idwD)) / 
+                     (maxValue(masked_idwD) - minValue(masked_idwD))
+
+# Invert the scale: Higher values become lower and vice versa
+inverted_raster3 <- 1 - normalized_raster3
+
+# Define the breaks for suitability classes (based on inverted scale)
+demand_breaks_equal <- seq(0, 1, length.out = 8)  # 7 suitability classes
+
+# Classify the raster
+demand_suitability_equal <- cut(values(inverted_raster3), breaks = demand_breaks_equal, labels = 7:1, include.lowest = TRUE)
+demand_suitability_raster <- setValues(inverted_raster3, as.numeric(demand_suitability_equal))
+
+#Plot
+
+tmap_mode("view")
+tm_shape(demand_suitability_raster) +
+  tm_raster(#col="var1.pred", 
+            style = "quantile", 
+            n = 7, 
+            palette= "Greens",
+            title = "Demand-proximity Suitability index",
+            legend.show = TRUE)+
+  tm_shape(maskedppn)+
+  tm_dots(size = "POP_MAX",
+          id="NAME",
+          col = "POP_MAX",
+          border.col = "black",
+          palette = "viridis",
+          border.alpha = 0.5)+
+  tm_layout(title = "Demand-proximity Suitability index")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+```{r}
+demand_suitability_raster
+```
+
+
+#### 3) Proximity to roads
+
+During installations, it is crucial to that potential sites for solar plants be accessible, that is they should be close to existing road netwrok to ease the logisitics of solar plant installations.
+
+
+
+
+```{r}
+roads = st_read("IDN_roads/IDN_roads.shp")
+
+library(dplyr) # For transforming the data
+
+# 1. Define the Projected Coordinate System (UTM Zone 48 South - Common for Indonesia)
+# This is crucial for using a resolution in meters.
+# EPSG: 32748
+TARGET_CRS <- 32748 
+TARGET_RESOLUTION_M <- 3500 # 3500 meters resolution
+
+# 2. Transform Vector Data to the Projected CRS
+bmap_proj <- st_transform(bmap, TARGET_CRS)
+roads_proj <- st_transform(roads, TARGET_CRS)
+
+# 3. Create a Raster Grid in Meters
+# The raster is created based on the projected boundary's extent
+r3_proj <- rast(
+    extent = ext(bmap_proj), 
+    resolution = TARGET_RESOLUTION_M, 
+    crs = st_crs(bmap_proj)$wkt
+)
+
+# 4. Convert sf objects to terra vector objects for masking/distance calculation
+bmap_vect_proj <- vect(bmap_proj)
+roads_vect_proj <- vect(roads_proj)
+
+# --- Rasterizing and Distance Calculation ---
+
+
+# 5. Compute distance to the nearest road network
+# r_dist3_unmasked contains distances in meters for the entire rectangular extent
+r_dist3_unmasked <- distance(r3_proj, roads_vect_proj) 
+
+# 6. Mask the distance raster to the Indonesia boundary
+r_dist3_mask <- mask(r_dist3_unmasked, bmap_vect_proj)
+
+
+# Project the masked distance raster from its current projected CRS (meters) to WGS84 (degrees)
+r_dist3_mask_WGS84 <- project(
+    x = r_dist3_mask, 
+    y = raster_template, 
+    method = "near" # Use 'near' (nearest neighbor) as this is classified suitability data
+)
+
+# Rename the layer in the WGS84 raster object
+names(r_dist3_mask_WGS84) <- "Distance_m"
+
+# --- Plot the Results ---
+tmap_mode("view") # For interactive plot
+
+tm_shape(r_dist3_mask_WGS84) +
+  tm_raster(
+    palette = "Blues", 
+    style = "cont", 
+    title = "Distance to Road Network (m)",
+    popup.vars = c("Distance (m)" = "layer"),
+    alpha = 0.8 # Make the raster layer slightly transparent for better base map view
+  ) +
+  tm_shape(roads_proj) +
+  tm_lines(
+    col = "black", # Use a single color like black for clarity over the blue raster
+    lwd = 1,
+    popup.vars = c("Road Type" = "RTT_DESCRI") # Assuming your roads file has a 'highway' column
+  ) +
+  tm_layout(
+    main.title = "Distance to Road Network in Indonesia (3.5km Grid)", 
+    legend.outside = TRUE
+  )
+```
+
+#### Road-proximity index
+
+Similar to the other proximity factors, an inverse suitability index is developed for distance to road network i.e. regions with smaller distance to roads have higher suitability index due to high accessibility of the regions.
+
+```{r}
+masked_idwRD = raster(r_dist3_mask_WGS84)
+# Normalize the raster values between 0 and 1
+normalized_raster4 <- (masked_idwRD - minValue(masked_idwRD)) / 
+                     (maxValue(masked_idwRD) - minValue(masked_idwRD))
+
+# Invert the scale: Higher values become lower and vice versa
+inverted_raster4 <- 1 - normalized_raster4
+
+# Define the breaks for suitability classes (based on inverted scale)
+road_breaks_equal <- seq(0, 1, length.out = 8)  # 7 suitability classes
+
+# Classify the raster
+road_suitability_equal <- cut(values(inverted_raster4), breaks = road_breaks_equal, labels = 1:7, include.lowest = TRUE)
+road_suitability_raster <- setValues(inverted_raster4, as.numeric(road_suitability_equal))
+
+# 1. Convert the template to terra (use r_dist3_mask as template)
+template_r3 <- rast(r_dist3_mask_WGS84) 
+
+# 2. Create the final suitability raster with the index values (1-7)
+road_suitability_raster <- setValues(template_r3, as.numeric(as.character(road_suitability_equal)))
+
+# 3. Rename the layer immediately (Optional but good practice)
+names(road_suitability_raster) <- "road_prox_Index"
+
+
+#Plot
+
+tmap_mode("view")
+tm_shape(road_suitability_raster) +
+  tm_raster(#col="var1.pred", 
+            style = "quantile", 
+            n = 7, 
+            palette= "Blues",
+            title = "Road-proximity Suitability index",
+            legend.show = TRUE)+
+  tm_shape(roads) +
+  tm_lines(#col = 000, 
+           lwd = 1) +
+  tm_layout(title = "Road-proximity Suitability index")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+### Multicriteria decision making
+
+Having calculated the suitability index for all regions they are combined to form one suitability index. The method used in the aggregation of the multiple criteria is analytical hierachical process (AHP) as developed by Saaty and Vargas.
+
+The climatic factors (SSRD and temperature) and the topographical factors have the required resolution of 12km2 grid cells however the proximity raster files need to be resampled to match the extent and resolution of the SSRD raster file i.e. 12km2 grid cells. The resampling method used is nearest neighbours to maintain discretized indexes for the various variables.
+
+
+
+
+```{r}
+
+
+#Resample the newly REPROJECTED rasters
+# (Resampling is still needed to ensure identical extent and resolution)
+demand_suitability_raster_resampled = resample(
+    rast(demand_suitability_raster),
+    rast(SSRD_suitability_raster),
+    method = "near"
+)
+
+grid_suitability_raster_resampled = resample(
+    grid_suitability_raster, # Use the REPROJECTED raster
+    rast(SSRD_suitability_raster),
+    method = "near"
+)
+
+road_suitability_raster_resampled = resample(
+    road_suitability_raster, # Use the REPROJECTED raster
+    rast(SSRD_suitability_raster),
+    method = "near"
+)
+```
+
+
+
+#### The weights are determined from the pair-wise importance matrix given in the methodology. Here, we check the consistency ratio to ensure the pair-wise comparisons are consistent
+
+```{r}
+pairwise_matrix <- matrix(
+  c(1,   6,   4,   2,   3,   4,    # SSRD compared to others
+    1/6, 1,   1/3,   1/6,   1/5,   1/4,    # Temperature compared to others
+    1/4, 3, 1,   1/2,   1/2,   1,  # Elevation compared to others
+    1/2, 6/1, 3/1, 1,   2,   1,  # Grid proximity compared to others
+    1/3, 5, 2, 1/2, 1,   3,  # Road proximity compared to others
+    1/4, 4, 1,   1,   1/3,   1),   # Demand proximity compared to others
+  nrow = 6, byrow = TRUE
+)
+
+# Weights (replace with your calculated weights)
+weights <- c(0.37, 0.04, 0.1, 0.21, 0.17, 0.11)  # Example weights
+
+# Step 1: Calculate weighted sum vector
+weighted_sum <- pairwise_matrix %*% weights
+
+# Step 2: Calculate consistency vector
+consistency_vector <- weighted_sum / weights
+
+# Step 3: Calculate lambda_max
+lambda_max <- mean(consistency_vector)
+
+# Step 4: Calculate Consistency Index (CI)
+n <- nrow(pairwise_matrix)
+CI <- (lambda_max - n) / (n - 1)
+
+# Step 5: Lookup Random Index (RI) for n criteria
+RI_values <- c(0, 0, 0.58, 0.90, 1.12, 1.24, 1.32, 1.41, 1.45)  # RI for 1-9 criteria
+RI <- RI_values[n]
+
+# Step 6: Calculate Consistency Ratio (CR)
+CR <- CI / RI
+
+# Print results
+cat("Lambda Max:", lambda_max, "\n")
+cat("Consistency Index (CI):", CI, "\n")
+cat("Random Index (RI):", RI, "\n")
+cat("Consistency Ratio (CR):", CR, "\n")
+
+```
+
+```{r}
+# Check if CR is acceptable
+if (CR < 0.1) {
+  cat("The pairwise comparisons are consistent (CR < 0.1).\n")
+} else {
+  cat("The pairwise comparisons are inconsistent (CR >= 0.1).\n")
+}
+```
+
+The weights derived from AHP in the methodology are given as
+
+```{r}
+weight_SSRD = 0.37
+weight_temp = 0.04
+weight_topo = 0.1
+weight_grid = 0.21
+weight_demand = 0.17
+weight_roads = 0.11
+
+```
+
+#### Using the weightings derived from the AHP process, a combined raster file is developed showing the most suitable locations for solar PV site installations.
+
+```{r}
+#Rename all the index columns in the spatial raster files
+names(Temp_suitability_raster) = c('TempIndex')
+names(SSRD_suitability_raster) = c('SSRDIndex','var1','annual_generation')
+names(topo_suitability_raster) = c('TopoIndex')
+names(grid_suitability_raster_resampled) = c('grid_prox_Index')
+names(demand_suitability_raster_resampled) = c('demand_prox_Index')
+names(road_suitability_raster_resampled) = c('road_prox_Index')
+```
+
+
+
+
+```{r}
+#Extract the first layer of SSRD_suitability
+SSRD_layer1 <- SSRD_suitability_raster[[1]] # Extract the first layer
+
+#Convert rasters to dataframes with NA preservation
+Temp_df <- as.data.frame(Temp_suitability_raster, xy = TRUE, na.rm = FALSE)
+SSRD_df <- as.data.frame(SSRD_layer1, xy = TRUE, na.rm = FALSE)
+topo_df <- as.data.frame(topo_suitability_raster, xy = TRUE, na.rm = FALSE)
+
+# Use the resampled layers directly
+grid_df <- as.data.frame(grid_suitability_raster_resampled, xy = TRUE, na.rm = FALSE)
+demand_df <- as.data.frame(demand_suitability_raster_resampled, xy = TRUE, na.rm = FALSE)
+roads_df <- as.data.frame(road_suitability_raster_resampled, xy = TRUE, na.rm = FALSE)
+
+# Merge the dataframes by coordinates
+# List of all dataframes
+dataframes <- list(SSRD_df, Temp_df, topo_df, grid_df, demand_df, roads_df)
+
+# Merge all dataframes
+combined_indices_df <- Reduce(function(x, y) merge(x, y, by = c("x", "y"), all = TRUE), dataframes)
+
+# --- Run this immediately before the calculation block ---
+print(names(combined_indices_df))
+#Calculate combined  indices
+combined_indices_df$combined_index = 
+  combined_indices_df$SSRDIndex * weight_SSRD+
+  combined_indices_df$TempIndex * weight_temp+
+  combined_indices_df$TopoIndex * weight_topo+
+  combined_indices_df$grid_prox_Index * weight_grid+
+  combined_indices_df$demand_prox_Index * weight_demand+
+  combined_indices_df$road_prox_Index * weight_roads
+View(combined_indices_df)
+
+```
+
+```{r}
+write.csv(
+  x = combined_indices_df, 
+  file = "combined_indices.csv",
+  row.names = FALSE # Best practice: prevents writing row numbers as a column
+)
+```
+
+
+#### The penultimate criteria before plotting the combined suitability index is to mask out regions in Indonseia that are not exploitable for solar PV installation:
+
+1)  Regions classified as protected: National parks, game reserves etc
+2)  Forested areas
+
+
+
+```{r plot_protected_areas}
+# PROTECTED AREAS REGIONS
+protected_areas = st_read("WDPA_WDOECM_Oct2025_Public_IDN_shp_1/WDPA_WDOECM_Oct2025_Public_IDN_shp-polygons.shp")
+
+# WATER BODIES
+IDN_rivers = st_read('IDN_water/IDN_water_lines_dcw.shp')
+IDN_water_bodies = st_read('IDN_water/IDN_water_areas_dcw.shp')
+
+tmap_mode("view")
+  tm_shape(protected_areas)+ #GAME RESERVES + NATIONAL PARKS + MARINE PARKS
+   tm_polygons(col = "DESIG_ENG",
+              popup.vars = TRUE)+
+  #tm_shape(IDN_rivers) +tm_lines(col="blue", lwd = 0.25, alpha = 0.5)+ #RIVERS
+  tm_shape(IDN_water_bodies) +tm_polygons(col = "blue") #WATER BODIES
+```
+#### The combined suitability index is plotted as shown
+
+
+```{r}
+library(terra)
+library(sf)
+library(tmap)
+library(dplyr)
+
+# 1. Load the Combined Indices Dataframe
+combined_indices_df <- read.csv("combined_indices.csv") 
+
+# 2. Get the Master Raster Template
+# This is the gold standard for CRS, extent, and resolution
+SSRD_template <- rast(SSRD_suitability_raster)
+
+# 3. Filter the Dataframe to essential XY and Value columns
+# This dataframe is now ready to be converted into a spatial vector.
+points_data <- combined_indices_df %>%
+    dplyr::select(x, y, combined_index) %>%
+    # Remove any rows where the combined_index calculation resulted in NA 
+    # (These areas will correctly become NA in the final raster)
+    na.omit() 
+
+# 4. Convert the Dataframe to a SPATIAL VECTOR (SpatVector)
+# We must first convert to an sf object to set the CRS, then convert to SpatVector.
+points_sf <- st_as_sf(points_data, coords = c("x", "y"), crs = st_crs(SSRD_template)$wkt)
+
+# 5. Convert to SpatVector (terra format)
+points_vect <- vect(points_sf)
+
+# 6. Rasterize the points onto the SSRD template
+# We use the 'combined_index' column as the field to fill the raster cells.
+combined_indices_raster <- rasterize(
+    x = points_vect, 
+    y = SSRD_template, 
+    field = "combined_index", 
+    fun = "mean" # Use mean to handle multiple points possibly falling in one cell
+)
+
+# 7. Rename the final layer
+names(combined_indices_raster) <- "combined_index"
+
+tmap_mode("view")
+
+tm_shape(combined_indices_raster) +
+  tm_raster(
+    col = "combined_index", 
+    style = "quantile",  
+    n = 7,  
+    palette = "viridis",
+    title = "Combined Suitability Index",
+    legend.show = TRUE
+  ) +
+  tm_layout(
+    title = "Combined Suitability Index",
+    title.position = c("center", "top"),
+    frame = FALSE 
+  ) +
+  tm_scale_bar(position = c("left", "bottom"))
+```
+
+
+
+#### Finally, we can determine the most suitable locations for PV power plant development and how many plants are required to meet the target.
+
+##### Number of solar plants required
+
+The required installed capacity of new solar power plants by 2040 has been established in the literature as 85GW or 180 TWh annual generation with 0.24 capacity factor. Visual inspection of the masked_raster_combined_df_merged dataframe shows the top suitable 12km2 cells have annual generation capacity of around 65TWh, hence three 12km2 Solar PV plants would meet the annual generation target.
+
+
+From analysis of the combined suitability index, a point vector file is created to show proposed locations of the newly installed sites
+
+```{r}
+coords <- data.frame(
+  x = c(107.5,111,112.5),  # Longitude
+  y = c(-6.75,-7,-7.35)      # Latitude
+)
+
+# Step 3: Create a point vector
+Solar_points <- st_as_sf(vect(coords, geom = c("x", "y"), crs = "EPSG:4326"))
+```
+
+```{r}
+# Step 2: Create an inverse mask
+# Assume protected_zones has values: 1 = protected, 0 = unprotected
+
+protected_areas_raster = rasterize(protected_areas, raster_template)
+inverse_mask <- protected_areas_raster == 0  # Keep areas outside protected zones
+# Step 3: Apply the mask to the target raster
+masked_raster_combined <- mask(combined_indices_raster, inverse_mask, maskvalue = 0)
+tmap_mode("view")
+tm_shape(masked_raster_combined$combined_index ) +
+  tm_raster(#col="var1.pred", 
+            style = "quantile", 
+            n = 7, 
+            palette= "viridis",
+            title = "Combined Suitability index",
+            legend.show = TRUE)+
+  tm_shape(Solar_points)+tm_dots(col = "blue", size = 0.75)+
+  tm_layout(title = "Combined Suitability index with protective zones excluded and proposed PV sites (black dots)")+
+  
+  tm_scale_bar(position = c("left", "bottom")) # Add scale bar
+```
+
+
+
+### Transmission line length
+
+We next calculate the length of transmission lines from the newly installed solar PV sites to the existing grid
+```{r}
+TARGET_CRS <- 32748
+
+# 2. Transform BOTH objects to the target CRS
+solar_points_proj <- st_transform(Solar_points, TARGET_CRS)
+lines_sf_proj <- st_transform(lines_sf, TARGET_CRS)
+tx_distances <- st_distance(solar_points_proj, lines_sf_proj)
+
+# Get the minimum distance for each point
+min_distances <- apply(tx_distances, 1, min)  # Shortest distance for each solar plant
+
+# Calculate the total distance
+total_distance <- sum(min_distances)
+total_distance_kms = total_distance/1000
+# Print the total distance
+cat("Total distance between new solar plants and transmission lines:", total_distance_kms, "kilometers\n")
+
+```
+## Financial analysis
+
+### Capital expenditure
+We begin by calculating the capital expenditure required for the investment. From the literature, the required capacity for solar is 85 GW and the length of new transmission lines is 81.23.
+
+```{r}
+New_capacity = 85000 #85 GW = 85000 MW
+capacity_rate = 1.16 #1.16M USD/MW
+connection_rate = 590 # 590 USD/MW.km
+Capex = (New_capacity * capacity_rate) + (connection_rate * New_capacity * total_distance_kms/(10^6))
+cat("Total capital expenditure is", Capex/10^3, "BN USD")
+```
+### Net present value
+```{r}
+calc_NPV <- function(annual_revenue, i=0.05, lifetime_yrs, CAPEX, OPEX=0){
+  costs_op <- rep(OPEX, lifetime_yrs) #operating cost
+  revenue <- rep(annual_revenue, lifetime_yrs) 
+  t <- seq(1, lifetime_yrs, 1) #output: 1, 2, 3, ...25
+  
+  NPV <- sum( (revenue - costs_op)/(1 + i)**t ) - CAPEX
+  return(round(NPV, 0))
+}
+```
+
+We first obtain annual revenue
+```{r}
+electricity_price = 0.0767 #£/kWh
+total_annual_generation = New_capacity*1000 * 365 * 24 
+total_annual_revenue = total_annual_generation * electricity_price *1.24 #Convert to USD
+cat("Total annual revenue is", total_annual_revenue/10^9, "BN $") 
+```
+
+
+```{r}
+
+npv= calc_NPV(annual_revenue = total_annual_revenue,lifetime_yrs=25, CAPEX=Capex  )
+ifelse(npv>0, "Support","object" )
+```
+### Levelized cost of electricity (LCOE)
+
+```{r}
+Life_span_generation_kWH <- function (yearly_generation_kWH, discount = 0.03, lifetime_yrs = 25){
+  t<- seq(1, lifetime_yrs, 1)
+  L_S_G <- sum(yearly_generation_kWH/(1+discount)**t)
+  return (round(L_S_G,0))
+}
+
+#NPV of cost. 
+#If you don't consider the operational cost, you can just use CAPEX as proxy for NPV of cost
+LCOE <- function(NPV_cost,Life_span_generation){
+  lcoe <- NPV_cost/Life_span_generation
+  return(round(lcoe,2))
+}
+
+lsg = Life_span_generation_kWH(yearly_generation_kWH=total_annual_generation)
+npv_cost = Capex
+
+lcoe = LCOE(npv_cost, lsg)
+cat("Levelized cost of electricity is:", lcoe, "$/kWh") 
+```
+
+
